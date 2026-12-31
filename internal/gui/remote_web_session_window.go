@@ -5,9 +5,11 @@ package gui
 import (
 	"context"
 	"errors"
+	"image/color"
 	"net"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -166,6 +168,20 @@ func currentLANAddresses() []string {
 	}
 	slices.Sort(result)
 	return result
+}
+
+// remoteLANURL is the address a phone on the same network would open, or ""
+// when address and port cannot form one yet.
+func remoteLANURL(address, port string) string {
+	port = strings.TrimSpace(port)
+	if port == "" {
+		port = remoteDefaultPort
+	}
+	number, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || number == 0 || net.ParseIP(address) == nil {
+		return ""
+	}
+	return "http://" + net.JoinHostPort(address, strconv.FormatUint(number, 10)) + "/"
 }
 
 // remoteConfigFromPrefs materializes the stored manager configuration. It
@@ -398,10 +414,12 @@ func (s *FyneScreen) buildRemoteWebSessionDialog() {
 	}
 	updateRemoveButton()
 
+	refreshQRCode := func() {}
 	addressSelect := widget.NewSelect(nil, func(chosen string) {
 		if !strings.HasSuffix(chosen, lang.L("(unavailable)")) {
 			prefs.SetString(remoteAddressPref, chosen)
 		}
+		refreshQRCode()
 	})
 	refreshAddressOptions := func() {
 		options := currentLANAddresses()
@@ -433,10 +451,12 @@ func (s *FyneScreen) buildRemoteWebSessionDialog() {
 			prefs.SetString(remoteExposurePref, remoteExposureLAN)
 			addressSelect.Enable()
 			refreshAddressOptions()
+			refreshQRCode()
 			return
 		}
 		prefs.SetString(remoteExposurePref, remoteExposureLocal)
 		addressSelect.Disable()
+		refreshQRCode()
 	})
 	if prefs.StringWithFallback(remoteExposurePref, remoteExposureLocal) == remoteExposureLAN {
 		exposureSelect.SetSelected(lang.L("Local network"))
@@ -448,6 +468,7 @@ func (s *FyneScreen) buildRemoteWebSessionDialog() {
 	portEntry.Text = prefs.StringWithFallback(remotePortPref, remoteDefaultPort)
 	portEntry.OnChanged = func(value string) {
 		prefs.SetString(remotePortPref, value)
+		refreshQRCode()
 	}
 
 	statusDot := canvas.NewCircle(theme.Color(theme.ColorNameDisabled))
@@ -496,6 +517,48 @@ func (s *FyneScreen) buildRemoteWebSessionDialog() {
 	lockedNotice := widget.NewLabel(lang.L("Stop the session to edit network settings"))
 	lockedNotice.Importance = widget.LowImportance
 	lockedNotice.Hide()
+
+	qrCode := canvas.NewImageFromImage(nil)
+	qrCode.FillMode = canvas.ImageFillContain
+	qrCode.ScaleMode = canvas.ImageScalePixels
+	// The code is always on white, whatever the theme.
+	qrCodeHint := canvas.NewText(lang.L("Start session first"), color.Black)
+	qrCodeHint.TextStyle.Bold = true
+	qrCodeStack := container.NewStack(qrCode, container.NewCenter(qrCodeHint))
+	qrCodeStack.Hide()
+	qrCodeLayout := &remoteQRCodeLayout{}
+	networkRow := container.New(qrCodeLayout)
+	qrCodeURL, qrCodeLive := "", false
+	refreshQRCode = func() {
+		snapshot := s.remoteSession.Snapshot()
+		live := snapshot.State == remoteSessionRunning && snapshot.URL != ""
+		target := ""
+		if prefs.StringWithFallback(remoteExposurePref, remoteExposureLocal) == remoteExposureLAN {
+			switch {
+			case live:
+				target = snapshot.URL
+			case slices.Contains(addressSelect.Options, addressSelect.Selected):
+				target = remoteLANURL(addressSelect.Selected, portEntry.Text)
+			}
+		}
+		qrCodeHint.Hidden = configurationLocked
+		if target != qrCodeURL || live != qrCodeLive {
+			qrCodeURL, qrCodeLive = target, live
+			qrCodeStack.Hide()
+			if target != "" {
+				if code, err := newRemoteSessionQRCode(target); err == nil {
+					qrCode.Image = code.image
+					if !live {
+						qrCode.Image = blurRemoteSessionQRCode(code.image)
+					}
+					qrCode.Refresh()
+					qrCodeLayout.margin = code.margin
+					qrCodeStack.Show()
+				}
+			}
+		}
+		networkRow.Refresh()
+	}
 
 	configControls := []fyne.Disableable{addRootButton, exposureSelect, addressSelect, portEntry}
 	applySnapshot := func(snapshot remoteSessionSnapshot) {
@@ -560,6 +623,7 @@ func (s *FyneScreen) buildRemoteWebSessionDialog() {
 		}
 		sessionButton.Refresh()
 		updateRemoveButton()
+		refreshQRCode()
 		if snapshot.State == remoteSessionRunning && snapshot.URL != "" {
 			openButton.Enable()
 			copyButton.Enable()
@@ -575,18 +639,19 @@ func (s *FyneScreen) buildRemoteWebSessionDialog() {
 	mediaButtons := container.NewHBox(addRootButton, removeRootButton)
 	networkTitle := widget.NewLabelWithStyle(lang.L("Network"), fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 	networkTitle.SizeName = theme.SizeNameHeadingText
-	networkSettings := container.NewVBox(
+	networkRow.Add(container.NewVBox(
 		container.New(&remoteColumnsLayout{ratio: 0.31}, widget.NewLabel(lang.L("Exposure")), exposureSelect),
 		container.New(&remoteColumnsLayout{ratio: 0.31}, widget.NewLabel(lang.L("LAN address")), addressSelect),
 		container.New(&remoteColumnsLayout{ratio: 0.31}, widget.NewLabel(lang.L("Port")), portEntry),
-		lockedNotice,
-	)
+	))
+	networkRow.Add(qrCodeStack)
 	accessContent := container.NewVBox(
 		rootsPanel,
 		mediaButtons,
 		widget.NewSeparator(),
 		networkTitle,
-		networkSettings,
+		networkRow,
+		lockedNotice,
 	)
 
 	sessionActions := container.NewVBox(
@@ -670,6 +735,44 @@ func (l *remoteColumnsLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
 	first := objects[0].MinSize()
 	second := objects[1].MinSize()
 	return fyne.NewSize(first.Width+theme.Padding()+second.Width, max(first.Height, second.Height))
+}
+
+// remoteQRCodeLayout puts a QR code to the right of the network fields. Its
+// modules span the fields from top to bottom, and only the white margin sticks
+// out, so toggling the code never resizes the dialog.
+type remoteQRCodeLayout struct {
+	margin float32
+}
+
+func (l *remoteQRCodeLayout) codeSize(height float32) float32 {
+	return height / (1 - 2*l.margin)
+}
+
+func (l *remoteQRCodeLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
+	if len(objects) != 2 {
+		return
+	}
+	fields, code := objects[0], objects[1]
+	fields.Move(fyne.NewPos(0, 0))
+	if !code.Visible() {
+		fields.Resize(size)
+		return
+	}
+	side := l.codeSize(size.Height)
+	fields.Resize(fyne.NewSize(size.Width-side-theme.Padding(), size.Height))
+	code.Move(fyne.NewPos(size.Width-side, -l.margin*side))
+	code.Resize(fyne.NewSquareSize(side))
+}
+
+func (l *remoteQRCodeLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
+	if len(objects) != 2 {
+		return fyne.Size{}
+	}
+	size := objects[0].MinSize()
+	if objects[1].Visible() {
+		size.Width += theme.Padding() + l.codeSize(size.Height)
+	}
+	return size
 }
 
 type remoteMinimumHeightLayout struct {
